@@ -23,13 +23,17 @@ import {
 } from "../models/orderCreation.server";
 import { buildOrderPayload } from "../lib/orderGrouping.server";
 import { parseImportOptions } from "../lib/importOptions";
-import { createDraftOrder, createPaidOrder, getPrimaryLocationId, getShopCurrency } from "../lib/shopifyOrderCreate.server";
+import {
+  createDraftOrder,
+  createPaidOrder,
+  getImportPacing,
+  getPrimaryLocationId,
+  getShopCurrency,
+  RATE_LIMITED_DELAY_MS,
+} from "../lib/shopifyOrderCreate.server";
 
-// 1 order per ~13s ≈ 4.6/min, safely under Shopify's ~5/min order-creation cap for dev/trial
-// stores. A prior 2-per-13s pacing (~9.2/min) exceeded that cap and caused live "Too many
-// attempts" failures - don't raise this without re-checking the real limit.
-const BATCH_LIMIT = 1;
-const BATCH_DELAY_MS = 13000;
+// Batch size and the delay between batches come from getImportPacing() on the server (slow for
+// dev/trial stores, fast for paid plans); the client just waits whatever nextDelayMs says.
 
 export const loader = async ({ request, params }: LoaderFunctionArgs) => {
   const { session } = await authenticate.admin(request);
@@ -92,7 +96,9 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
   }
 
   if (intent === "processBatch") {
-    const groupKeys = await getNextPendingGroupKeys(job.id, BATCH_LIMIT);
+    const pacing = await getImportPacing(admin);
+    const groupKeys = await getNextPendingGroupKeys(job.id, pacing.batchSize);
+    let nextDelayMs = pacing.delayMs;
 
     if (groupKeys.length > 0) {
       const shopCurrency = await getShopCurrency(admin);
@@ -134,6 +140,10 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
           if (result.orderId) {
             await markGroupImported(job.id, groupKey, result.orderId);
             await logAccess(session.shop, "order_created", result.orderId);
+          } else if (result.rateLimited) {
+            // Leave this group pending and stop the batch; the client waits longer before the next one.
+            nextDelayMs = RATE_LIMITED_DELAY_MS;
+            break;
           } else {
             const message = result.userErrors.map((e) => e.message).join("; ") || "Order creation failed.";
             await markGroupError(job.id, groupKey, message);
@@ -144,7 +154,7 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
       }
     }
 
-    return { counts: await getOrderCreationCounts(job.id) };
+    return { counts: await getOrderCreationCounts(job.id), nextDelayMs };
   }
 
   if (intent === "retryGroup") {
@@ -168,7 +178,7 @@ export default function ImportCreateOrders() {
     error?: string;
     limitReached?: boolean;
   }>();
-  const processFetcher = useFetcher<{ counts?: OrderCreationCounts; error?: string }>();
+  const processFetcher = useFetcher<{ counts?: OrderCreationCounts; error?: string; nextDelayMs?: number }>();
   const retryFetcher = useFetcher<{ counts?: OrderCreationCounts; error?: string }>();
 
   const [counts, setCounts] = useState<OrderCreationCounts>(initialCounts);
@@ -216,7 +226,8 @@ export default function ImportCreateOrders() {
       const formData = new FormData();
       formData.append("intent", "processBatch");
       processFetcher.submit(formData, { method: "post" });
-    }, BATCH_DELAY_MS);
+      // First batch goes immediately; after that the server sets the pace.
+    }, processFetcher.data?.nextDelayMs ?? 0);
 
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps

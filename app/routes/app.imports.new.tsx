@@ -69,17 +69,21 @@ import {
   parseImportOptions,
   type OrderImportOptions,
 } from "../lib/importOptions";
-import { createDraftOrder, createPaidOrder, getPrimaryLocationId, getShopCurrency } from "../lib/shopifyOrderCreate.server";
+import {
+  createDraftOrder,
+  createPaidOrder,
+  getImportPacing,
+  getPrimaryLocationId,
+  getShopCurrency,
+  RATE_LIMITED_DELAY_MS,
+} from "../lib/shopifyOrderCreate.server";
 import { getPlatformPreset } from "../lib/platformPresets";
 import { detectMappingForPlatform } from "../lib/platformPresets.server";
 
 const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 const MATCH_BATCH_LIMIT = 25;
-// 1 order per ~13s ≈ 4.6/min, safely under Shopify's ~5/min order-creation cap for dev/trial
-// stores. A prior 2-per-13s pacing (~9.2/min) exceeded that cap and caused live "Too many
-// attempts" failures - don't raise this without re-checking the real limit.
-const CREATE_BATCH_LIMIT = 1;
-const CREATE_BATCH_DELAY_MS = 13000;
+// Batch size and the delay between batches come from getImportPacing() on the server (slow for
+// dev/trial stores, fast for paid plans); the client just waits whatever nextDelayMs says.
 const PREVIEW_ROWS = 10;
 
 function parseOrderMode(value: string | null | undefined): "draft" | "paid" {
@@ -262,7 +266,9 @@ export const action = async ({ request }: ActionFunctionArgs) => {
     const columnMapping: Record<string, string> = JSON.parse(job.columnMapping);
     const orderMode = job.orderMode as "draft" | "paid";
     const importOptions = parseImportOptions(job.options, job.suppressNotifications);
-    const groupKeys = await getNextPendingGroupKeys(job.id, CREATE_BATCH_LIMIT);
+    const pacing = await getImportPacing(admin);
+    const groupKeys = await getNextPendingGroupKeys(job.id, pacing.batchSize);
+    let nextDelayMs = pacing.delayMs;
 
     if (groupKeys.length > 0) {
       const shopCurrency = await getShopCurrency(admin);
@@ -304,6 +310,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           if (result.orderId) {
             await markGroupImported(job.id, groupKey, result.orderId);
             await logAccess(session.shop, "order_created", result.orderId);
+          } else if (result.rateLimited) {
+            // Leave this group pending and stop the batch; the client waits longer before the next one.
+            nextDelayMs = RATE_LIMITED_DELAY_MS;
+            break;
           } else {
             const message =
               result.userErrors.map((e) => e.message).join("; ") || "Order creation failed.";
@@ -323,6 +333,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
       intent,
       creationCounts: await getOrderCreationCounts(job.id),
       errorGroups: await getErrorGroups(job.id),
+      nextDelayMs,
     };
   }
 
@@ -418,6 +429,8 @@ export default function NewImport() {
   const [orderCount, setOrderCount] = useState<number | null>(null);
   const [creationCounts, setCreationCounts] = useState<OrderCreationCounts | null>(null);
   const [errorGroups, setErrorGroups] = useState<ErrorGroup[]>([]);
+  // First batch goes immediately; after that the server sets the pace via nextDelayMs.
+  const [createDelayMs, setCreateDelayMs] = useState(0);
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [templateName, setTemplateName] = useState("");
   const [pageError, setPageError] = useState<string | null>(null);
@@ -577,6 +590,7 @@ export default function NewImport() {
     if (data.intent === "prepareOrders") {
       setOrderCount(data.orderCount);
       setCreationCounts(data.creationCounts);
+      setCreateDelayMs(0);
       setPhase("creating");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -634,7 +648,7 @@ export default function NewImport() {
       formData.append("intent", "createBatch");
       formData.append("jobId", upload.jobId);
       createFetcher.submit(formData, { method: "post" });
-    }, CREATE_BATCH_DELAY_MS);
+    }, createDelayMs);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, creationCounts, createFetcher.state]);
@@ -648,6 +662,7 @@ export default function NewImport() {
     }
     if (data.creationCounts) setCreationCounts(data.creationCounts);
     if (data.errorGroups) setErrorGroups(data.errorGroups);
+    if ("nextDelayMs" in data && typeof data.nextDelayMs === "number") setCreateDelayMs(data.nextDelayMs);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [createFetcher.data]);
 
@@ -658,6 +673,7 @@ export default function NewImport() {
     formData.append("jobId", upload.jobId);
     formData.append("groupKey", groupKey);
     createFetcher.submit(formData, { method: "post" });
+    setCreateDelayMs(0);
     setPhase("creating");
   };
 

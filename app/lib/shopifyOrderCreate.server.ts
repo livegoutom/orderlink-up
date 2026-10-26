@@ -4,6 +4,41 @@ export interface CreateResult {
   orderId: string | null;
   orderName: string | null;
   userErrors: { field: string[] | null; message: string }[];
+  // Still "Too many attempts" after the built-in backoff retry - the caller should leave this
+  // group pending and slow down, not mark it as failed.
+  rateLimited: boolean;
+}
+
+export interface ImportPacing {
+  batchSize: number;
+  delayMs: number;
+}
+
+// Shopify caps dev/trial stores at 5 new orders per minute: 1 order per ~13s ≈ 4.6/min stays
+// under it. A prior 2-per-13s pacing (~9.2/min) caused live "Too many attempts" failures.
+const LIMITED_STORE_PACING: ImportPacing = { batchSize: 1, delayMs: 13000 };
+// Paid plans have no documented per-minute order cap, only GraphQL cost limits (handled by
+// executeWithThrottleRetry). If Shopify still pushes back, RATE_LIMITED_DELAY_MS slows us down.
+const FULL_SPEED_PACING: ImportPacing = { batchSize: 10, delayMs: 1000 };
+export const RATE_LIMITED_DELAY_MS = 30000;
+
+// Falls back to the limited pacing whenever the plan can't be read - too slow is safe, too fast
+// fails orders.
+export async function getImportPacing(admin: { graphql: AdminGraphqlClient }): Promise<ImportPacing> {
+  try {
+    const response = await admin.graphql(`#graphql
+      query ShopPlan {
+        shop { plan { partnerDevelopment displayName } }
+      }
+    `);
+    const json = await response.json();
+    const plan = json.data?.shop?.plan;
+    if (!plan) return LIMITED_STORE_PACING;
+    const limited = plan.partnerDevelopment || /trial|development|staff/i.test(plan.displayName ?? "");
+    return limited ? LIMITED_STORE_PACING : FULL_SPEED_PACING;
+  } catch {
+    return LIMITED_STORE_PACING;
+  }
 }
 
 const DRAFT_ORDER_CREATE_MUTATION = `#graphql
@@ -41,6 +76,7 @@ export async function createDraftOrder(
     orderId: payload?.draftOrder?.id ?? null,
     orderName: payload?.draftOrder?.name ?? null,
     userErrors: payload?.userErrors ?? topLevelErrorsAsUserErrors(json),
+    rateLimited: isRateLimited(payload?.userErrors),
   };
 }
 
@@ -62,6 +98,7 @@ export async function createPaidOrder(
     orderId: payload?.order?.id ?? null,
     orderName: payload?.order?.name ?? null,
     userErrors: payload?.userErrors ?? topLevelErrorsAsUserErrors(json),
+    rateLimited: isRateLimited(payload?.userErrors),
   };
 }
 
